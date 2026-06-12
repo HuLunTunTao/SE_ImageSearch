@@ -1,0 +1,43 @@
+app:
+  env: development
+
+database:
+  url: ''
+
+model:
+  name: MobileCLIP-S1 image encoder
+  profile: mobileclip-s1
+  modelPath: ../experiments/image-search/models/mobileclip-s1-image-encoder.onnx
+  expectedSha256: de3c4123828c3bf5263a8de4ae96bae6077265f825ebbb522a3a0548a15cfb6f
+  source: https://github.com/apple/ml-mobileclip
+  license: Apple Machine Learning Research Model License Agreement; research and academic development only
+
+benchmark:
+  datasetRoot: ../experiments/image-search/data/Stanford_Online_Products/Stanford_Online_Products
+  labelFile: Ebay_test.txt
+  maxClasses: 100
+
+search:
+  topK: 5
+
+image:
+  maxBytes: 2097152
+  allowedMimes:
+    - image/jpeg
+    - image/png
+    - image/webp
+    - image/gif
+  storage:
+    provider: cos
+    cos:
+      bucket: ''
+      region: ''
+      prefix: swe-project/images/
+      publicBaseUrl: ''
+
+worker:
+  tempDir: /tmp/swe-image-search
+  inferenceConcurrency: 1
+
+logger:
+  level: info

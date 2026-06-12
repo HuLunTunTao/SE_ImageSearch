@@ -1,0 +1,46 @@
+# Copy this file to config.development.yaml or config.production.yaml and fill real values.
+app:
+  env: development
+
+database:
+  # Reserved for the next phase: PostgreSQL + pgvector task and vector storage.
+  # Keep the same field name as SE_Backend config.
+  url: postgresql://user:password@127.0.0.1:5432/swe_dev
+
+model:
+  name: MobileCLIP-S1 image encoder
+  profile: mobileclip-s1
+  modelPath: models/mobileclip-s1-image-encoder.onnx
+  expectedSha256: de3c4123828c3bf5263a8de4ae96bae6077265f825ebbb522a3a0548a15cfb6f
+  source: https://github.com/apple/ml-mobileclip
+  license: Apple Machine Learning Research Model License Agreement; research and academic development only
+
+benchmark:
+  datasetRoot: data/Stanford_Online_Products
+  labelFile: Ebay_test.txt
+  maxClasses: 1000
+
+search:
+  topK: 5
+
+image:
+  maxBytes: 2097152
+  allowedMimes:
+    - image/jpeg
+    - image/png
+    - image/webp
+    - image/gif
+  storage:
+    provider: cos
+    cos:
+      bucket: your-bucket-1250000000
+      region: ap-guangzhou
+      prefix: swe-project/images/
+      publicBaseUrl: https://your-bucket-1250000000.cos.ap-guangzhou.myqcloud.com
+
+worker:
+  tempDir: /tmp/swe-image-search
+  inferenceConcurrency: 1
+
+logger:
+  level: info

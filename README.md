@@ -1,83 +1,54 @@
-# Visual Search in Rust
+# SWE Image Search
 
-Visual Search in Rust is a single responsibility server/library performing similar images queries. It works by 
-extracting features using a selected deep learning model and indexing them using an approximate nearest neighbors
-algorithm. 
+Rust image-search component for the SWE course project.
 
-Examples
------------
+This repository intentionally preserves the upstream `pjankiewicz/visual-search`
+commit history to credit the original Rust visual-search work. See
+[`NOTICE.md`](./NOTICE.md).
 
-Below are examples of search results using a dataset of ecommerce images. Each collection has about 500-600 images.
+## Current Scope
 
-<img src="images/examples/shoes_1.png" alt="Similar shoes images"/>
+- Loads configuration from YAML, following the same naming style as `SE_Backend`.
+- Runs an isolated image-similarity benchmark over Stanford Online Products.
+- Supports:
+  - `mobileclip-s1`
+  - `mobilenetv2`
+- Uses Rust + Tract to run ONNX models.
+- Stores normalized `f32` vectors in memory only for benchmark evaluation.
 
-<img src="images/examples/girls_apparel_1.png" alt="Similar girls' dresses"/>
+The next phase will replace the benchmark-only path with PostgreSQL task tables,
+COS image download, and pgvector persistence.
 
-Features
------------
+## Configuration
 
-- Ability to extract features from any ONNX model (https://github.com/onnx/models/tree/master/vision/classification)
-- Image transformation pipeline written fully in Rust
-- Supports indexing local image files (bytes) or remote (URL)
-- Standalone server for image similarity search (using approximate nearest neighbors algorithm)
-- Use as a server or as a library
-- Multithreaded and async indexing
-- Python SDK
+Copy the example and edit paths:
 
-See example how to use the [SDK](sdk/sdk_example/visual_search_python_sdk_example.ipynb)
-
-How it works
------------
-
-`visual-search` wraps ONNX format and creates a structure that includes:
-- Url of the model (in this case ONNX model from the [Microsoft repository](https://github.com/onnx/models))
-- Image transformation pipeline that is necessary to process the image
-- Layer name to extract features from (it is almost always last but one layer)
-
-As far as we know this structure should be able to define any model from the ONNX
-repository. From the model we extract image features and index them in a predefined
-collection of images.
-
-```rust
-let model_config = ModelConfig {
-    model_name: "SqueezeNet".into(),
-    model_url: "https://github.com/onnx/models/raw/master/vision/classification/squeezenet/model/squeezenet1.1-7.onnx".into(),
-    image_transformation: TransformationPipeline {
-        steps: vec![
-            ResizeRGBImageAspectRatio { image_size: ImageSize { width: 224, height: 224 }, scale: 87.5, filter: FilterType::Nearest }.into(),
-            CenterCrop { crop_size: ImageSize {width: 224, height: 224} }.into(),
-            ToArray {}.into(),
-            Normalization { sub: [0.485, 0.456, 0.406], div: [0.229, 0.224, 0.225], zeroone: true }.into(),
-            ToTensor {}.into(),
-        ]
-    },
-    image_size: ImageSize { width: 224, height: 224 },
-    layer_name: Some("squeezenet0_pool3_fwd".to_string()),
-    channels: Channels::CWH
-}
+```bash
+cp config/config.example.yaml config/config.development.yaml
 ```
 
-Installation
------------
+Important fields intentionally mirror backend config names:
 
-From source:
+- `database.url`
+- `image.maxBytes`
+- `image.allowedMimes`
+- `image.storage.provider`
+- `image.storage.cos.*`
+- `logger.level`
 
-1. Clone this repository
-2. Run `cargo build --release`
-3. Run server `target/release/image-embedding-rust --config config/config.toml`
+Model and benchmark fields:
 
-For production remember to change the bearer token in config.toml
+- `model.profile`: `mobileclip-s1` or `mobilenetv2`
+- `model.modelPath`: local ONNX path
+- `benchmark.datasetRoot`: Stanford Online Products root containing `Ebay_test.txt`
+- `benchmark.maxClasses`: number of product classes to evaluate
 
-Benchmark
------------
+## Run
 
-It takes 100 seconds to index 1000 images using MobileNetV2 backbone model using 4 workers.
+```bash
+cargo run --release -- --config config/config.development.yaml
+```
 
-Searching for a single image takes 150 milliseconds.
-
-To do
------------
-
-- [ ] persistence (right now the server is fully in-memory)
-- [ ] logging
-- [ ] clean all warnings
+The MobileCLIP-S1 model weights are not committed. During PoC the image encoder
+ONNX was exported from Apple's official checkpoint and used only for research
+and academic development.
