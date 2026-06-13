@@ -1095,7 +1095,7 @@ impl ImageSearchWorker {
                   "createdAt",
                   "updatedAt"
                 )
-                VALUES ($1, $2, $3::vector, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                VALUES ($1, $2, $3::text::vector, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                 ON CONFLICT ("itemId", "modelProfile", "modelSha256")
                 DO UPDATE SET
                   "imageId" = EXCLUDED."imageId",
@@ -1127,7 +1127,7 @@ impl ImageSearchWorker {
                     UPDATE "ImageSearchTask"
                     SET
                       "status" = 'done',
-                      "embedding" = $2::vector,
+                      "embedding" = $2::text::vector,
                       "error" = NULL,
                       "leaseUntil" = NULL,
                       "updatedAt" = CURRENT_TIMESTAMP
