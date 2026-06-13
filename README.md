@@ -1,121 +1,174 @@
-# SWE Image Search
+# SWE 识图搜索组件
 
-Rust image-search component for the SWE course project.
+本仓库是 SWE 校园二手交易课程项目的 Rust 识图搜索组件。它负责加载 ONNX
+图像编码模型，从 PostgreSQL 任务队列领取任务，为商品首图或用户搜索图片生成
+512 维归一化向量，并配合 pgvector 完成相似商品搜索。
 
-This repository intentionally preserves the upstream `pjankiewicz/visual-search`
-commit history to credit the original Rust visual-search work. See
-[`NOTICE.md`](./NOTICE.md).
+当前实现已经部署到项目 Ubuntu 服务器，采用单 Worker、单模型实例、单推理槽，
+适配 2 vCPU / 2 GiB 的课程演示环境。
 
-## Current Scope
+## 上游项目与许可证
 
-- Loads configuration from YAML, following the same naming style as `SE_Backend`.
-- Loads the ONNX image encoder at startup through a small worker-style CLI.
-- Runs an isolated image-similarity benchmark over Stanford Online Products.
-- Generates a normalized embedding summary for a single local image.
-- Processes local JSON embedding tasks from a file-system queue.
-- Supports:
-  - `mobileclip-s1`
-  - `mobilenetv2`
-- Uses Rust + Tract to run ONNX models.
-- Stores normalized `f32` vectors in memory only for benchmark evaluation.
+本仓库基于 Paweł Jankiewicz 的
+[`pjankiewicz/visual-search`](https://github.com/pjankiewicz/visual-search)
+继续开发，并完整保留了上游 Git 提交历史。
 
-The next phase will replace the benchmark-only path with PostgreSQL task tables,
-COS image download, and pgvector persistence.
+- 上游作者：Paweł Jankiewicz
+- 上游仓库：<https://github.com/pjankiewicz/visual-search>
+- 上游许可证：MIT
+- 许可证文件：[`LICENSE`](./LICENSE)
+- 衍生项目说明：[`NOTICE.md`](./NOTICE.md)
 
-## Configuration
+感谢原作者公开 Rust 视觉搜索实现。本项目保留原作者版权声明和 MIT
+许可证；私有仓库属性不改变上游代码的许可证要求。
 
-Copy the example and edit paths:
+## 当前架构
+
+```text
+微信小程序
+  -> SE_Backend：校验用户、图片归属和一次性 ALTCHA proof
+  -> PostgreSQL ImageSearchTask
+  -> SE_ImageSearch Rust Worker：下载 Image.url，生成 embedding
+  -> ItemImageEmbedding / query task embedding
+  -> SE_Backend 使用 pgvector cosine 距离返回 on_sale 商品
+```
+
+当前约束：
+
+- 只为商品首图建立索引。
+- 使用 MobileCLIP-S1 image encoder，输出 512 维归一化向量。
+- 使用 pgvector 精确检索，当前数据量不启用 HNSW。
+- Worker 使用 `FOR UPDATE SKIP LOCKED` 和任务租约领取任务。
+- 单进程、单模型、单执行槽，避免与后端争抢服务器资源。
+- 模型文件、数据集、图片、生产配置和数据库密码均不进入 Git。
+
+服务器实测：
+
+- 15 个现有在售商品首图已完成回填。
+- 单图推理约 410-480 ms。
+- 常驻 Worker RSS 约 180 MiB。
+- systemd 限制为 `CPUQuota=100%`、`MemoryMax=500M`、`MemorySwapMax=0`。
+
+## 目录
+
+```text
+config/                 YAML 配置示例
+docs/                   设计说明
+scripts/                benchmark 辅助脚本
+src/main.rs             CLI、模型推理、本地队列和数据库 Worker
+LICENSE                 上游 MIT 许可证
+NOTICE.md               上游致谢与模型许可说明
+```
+
+## 配置
+
+复制开发配置示例：
 
 ```bash
 cp config/config.example.yaml config/config.development.yaml
 ```
 
-Important fields intentionally mirror backend config names:
+主要字段：
 
-- `database.url`
-- `image.maxBytes`
-- `image.allowedMimes`
-- `image.storage.provider`
-- `image.storage.cos.*`
-- `logger.level`
+- `database.url`：PostgreSQL 连接串。
+- `model.profile`：当前生产使用 `mobileclip-s1`。
+- `model.imageEncoderPath` 或 `model.modelPath`：本地 ONNX 模型路径。
+- `model.expectedSha256`：模型文件 SHA-256，用于区分模型版本。
+- `image.maxBytes`：允许下载处理的最大图片大小。
+- `worker.taskDir`：本地队列目录。
+- `worker.pollFallbackMilliseconds`：数据库或本地队列轮询间隔。
+- `worker.inferenceConcurrency`：当前应保持为 `1`。
 
-Model and benchmark fields:
+不要提交 `config/config.production.yaml` 或任何真实密码。
 
-- `model.profile`: `mobileclip-s1` or `mobilenetv2`
-- `model.modelPath`: local ONNX path
-- `benchmark.datasetRoot`: Stanford Online Products root containing `Ebay_test.txt`
-- `benchmark.maxClasses`: number of product classes to evaluate
+## 常用命令
 
-## Commands
-
-```bash
-cargo run --release -- health
-```
-
-Loads YAML and the configured model, then prints basic readiness fields.
+运行本地静态检查：
 
 ```bash
-cargo run --release -- health-db
+cargo fmt --check
+cargo check
+cargo clippy -- -D warnings
 ```
 
-Loads YAML and the configured model, then checks `database.url`.
+检查模型与数据库连接：
 
 ```bash
-cargo run --release -- embed-image --image /path/to/image.jpg
+cargo run --release -- --config config/config.development.yaml health-db
 ```
 
-Loads YAML and the configured model, embeds one local image, and prints:
+为单张本地图片生成向量摘要：
 
-- embedding dimension
-- L2 norm after normalization
-- the first 8 vector values
-- embedding latency
+```bash
+cargo run --release -- --config config/config.development.yaml \
+  embed-image --image /path/to/image.jpg
+```
+
+运行 PostgreSQL Worker：
+
+```bash
+cargo run --release -- --config config/config.production.yaml worker-db
+```
+
+单次领取任务，便于调试：
+
+```bash
+cargo run --release -- --config config/config.development.yaml \
+  worker-db --once
+```
+
+本地 JSON 队列仍保留用于隔离调试：
 
 ```bash
 cargo run --release -- enqueue-local --image /path/to/image.jpg
-```
-
-Creates a local JSON task under `worker.taskDir/pending/`.
-
-```bash
-cargo run --release -- worker
-```
-
-Runs a long-lived local worker. It loads the model once, then polls:
-
-- `worker.taskDir/pending/*.json`
-- successful results to `worker.taskDir/done/<taskId>.json`
-- failures to `worker.taskDir/failed/<taskId>.json`
-
-For one-shot local verification:
-
-```bash
 cargo run --release -- worker --once
 ```
 
-Successful task results include `dimensions`, `norm`, `embeddingMs`, and the
-full normalized `embedding` vector.
+运行 Stanford Online Products 基准：
 
 ```bash
-cargo run --release -- worker-db
+scripts/run-benchmark.sh
 ```
 
-Runs the PostgreSQL-backed worker used by the backend. It claims
-`ImageSearchTask` rows with `FOR UPDATE SKIP LOCKED`, downloads the image URL,
-generates a 512-dimensional normalized vector, and writes either
-`ItemImageEmbedding` or query-task `embedding` results.
+## 数据库任务
+
+Worker 处理两种 `ImageSearchTask.taskType`：
+
+- `index_item`：为商品首图生成向量，并 upsert 到 `ItemImageEmbedding`。
+- `query`：为用户搜索图片生成向量，并写回 `ImageSearchTask.embedding`。
+
+任务状态包括 `pending`、`running`、`done`、`failed`。单个任务失败时，Worker
+会记录错误并继续运行，不会退出常驻进程。
+
+## 生产部署现状
+
+当前课程项目服务器使用以下路径：
+
+```text
+/opt/SWE_project/image-search/current
+/opt/SWE_project/image-search/models/mobileclip-s1-image-encoder.onnx
+/opt/SWE_project/image-search/config/config.production.yaml
+/etc/systemd/system/swe-image-search.service
+```
+
+服务检查：
 
 ```bash
-cargo run --release -- benchmark
+systemctl status swe-image-search.service
+/opt/SWE_project/image-search/current/target/release/swe-image-search \
+  --config /opt/SWE_project/image-search/config/config.production.yaml health-db
 ```
 
-Runs the Stanford Online Products benchmark. If no subcommand is provided,
-`benchmark` is used for backward compatibility:
+## 模型与数据集说明
 
-```bash
-cargo run --release -- --config config/config.development.yaml
-```
+- MobileCLIP-S1 模型权重不属于本仓库，也不会提交到 Git。
+- 当前模型仅用于课程、研究和学术开发演示；使用者应自行遵守 Apple
+  MobileCLIP 模型许可证。
+- Stanford Online Products 数据集仅用于本地 benchmark，不属于本仓库。
+- 本组件不上传或发布用户图片数据。
 
-The MobileCLIP-S1 model weights are not committed. During PoC the image encoder
-ONNX was exported from Apple's official checkpoint and used only for research
-and academic development.
+## 项目定位
+
+这是课程项目组件，不是商业级通用视觉搜索平台。当前设计优先保证可解释、
+可部署和资源可控；多图索引、HNSW、多 Worker、任务监控面板和模型版本自动迁移
+可在数据规模增长后再实现。

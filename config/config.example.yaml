@@ -3,8 +3,7 @@ app:
   env: development
 
 database:
-  # Reserved for the next phase: PostgreSQL + pgvector task and vector storage.
-  # Keep the same field name as SE_Backend config.
+  # PostgreSQL task queue and pgvector storage. Keep the same field name as SE_Backend.
   url: postgresql://user:password@127.0.0.1:5432/swe_dev
 
 model:
