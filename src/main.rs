@@ -42,8 +42,10 @@ struct AppSection {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelSection {
+    #[serde(default = "default_model_name")]
     name: String,
     profile: String,
+    #[serde(alias = "imageEncoderPath")]
     model_path: PathBuf,
     #[serde(default)]
     expected_sha256: Option<String>,
@@ -194,6 +196,10 @@ impl Default for LoggerSection {
 
 fn default_env() -> String {
     "development".to_string()
+}
+
+fn default_model_name() -> String {
+    "image-encoder".to_string()
 }
 
 fn default_label_file() -> PathBuf {
