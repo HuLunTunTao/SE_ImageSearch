@@ -1,4 +1,6 @@
+use image::RgbImage;
 use image::imageops::FilterType;
+use postgres::{Client, NoTls, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -261,7 +263,12 @@ enum Command {
         image_path: PathBuf,
     },
     Health,
+    HealthDb,
     Worker {
+        once: bool,
+        max_tasks: Option<usize>,
+    },
+    WorkerDb {
         once: bool,
         max_tasks: Option<usize>,
     },
@@ -307,6 +314,13 @@ struct LocalTaskFailure {
     error: String,
 }
 
+struct DbTask {
+    id: i32,
+    task_type: String,
+    image_id: i32,
+    item_id: Option<i32>,
+}
+
 #[derive(Clone, Copy)]
 enum ModelProfile {
     MobileClipS1,
@@ -337,7 +351,9 @@ fn usage(exit_code: i32) -> ! {
   swe-image-search [--config <path>] enqueue-local --image <path>
   swe-image-search [--config <path>] embed-image --image <path>
   swe-image-search [--config <path>] health
+  swe-image-search [--config <path>] health-db
   swe-image-search [--config <path>] worker [--once] [--max-tasks <n>]
+  swe-image-search [--config <path>] worker-db [--once] [--max-tasks <n>]
 
 If no subcommand is provided, benchmark is used."
     );
@@ -355,6 +371,7 @@ fn parse_cli() -> Cli {
             "--help" | "-h" => usage(0),
             "benchmark" => command = Some(Command::Benchmark),
             "health" => command = Some(Command::Health),
+            "health-db" => command = Some(Command::HealthDb),
             "enqueue-local" => {
                 let mut image_path = None;
                 while let Some(enqueue_arg) = args.next() {
@@ -417,6 +434,31 @@ fn parse_cli() -> Cli {
                     }
                 }
                 command = Some(Command::Worker { once, max_tasks });
+            }
+            "worker-db" => {
+                let mut once = false;
+                let mut max_tasks = None;
+                while let Some(worker_arg) = args.next() {
+                    match worker_arg.as_str() {
+                        "--once" => once = true,
+                        "--max-tasks" => {
+                            let value = args.next().unwrap_or_else(|| {
+                                eprintln!("worker-db --max-tasks requires a positive integer");
+                                usage(1);
+                            });
+                            max_tasks = Some(value.parse::<usize>().unwrap_or_else(|e| {
+                                eprintln!("invalid worker-db --max-tasks value: {e}");
+                                usage(1);
+                            }));
+                        }
+                        "--help" | "-h" => usage(0),
+                        _ => {
+                            eprintln!("unknown worker-db argument: {worker_arg}");
+                            usage(1);
+                        }
+                    }
+                }
+                command = Some(Command::WorkerDb { once, max_tasks });
             }
             _ => {
                 eprintln!("unknown argument: {arg}");
@@ -580,6 +622,23 @@ fn preprocess(path: &Path, profile: ModelProfile) -> Result<tract_ndarray::Array
     let image = image::open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .to_rgb8();
+    preprocess_rgb(image, profile)
+}
+
+fn preprocess_bytes(
+    bytes: &[u8],
+    profile: ModelProfile,
+) -> Result<tract_ndarray::Array4<f32>, String> {
+    let image = image::load_from_memory(bytes)
+        .map_err(|e| format!("failed to decode image bytes: {e}"))?
+        .to_rgb8();
+    preprocess_rgb(image, profile)
+}
+
+fn preprocess_rgb(
+    image: RgbImage,
+    profile: ModelProfile,
+) -> Result<tract_ndarray::Array4<f32>, String> {
     let size = profile.image_size();
     let resized = match profile {
         ModelProfile::MobileClipS1 => {
@@ -613,6 +672,22 @@ fn preprocess(path: &Path, profile: ModelProfile) -> Result<tract_ndarray::Array
 
 fn embed(model: &RunnableModel, path: &Path, profile: ModelProfile) -> Result<Vec<f32>, String> {
     let tensor = preprocess(path, profile)?;
+    embed_tensor(model, tensor)
+}
+
+fn embed_image_bytes(
+    model: &RunnableModel,
+    bytes: &[u8],
+    profile: ModelProfile,
+) -> Result<Vec<f32>, String> {
+    let tensor = preprocess_bytes(bytes, profile)?;
+    embed_tensor(model, tensor)
+}
+
+fn embed_tensor(
+    model: &RunnableModel,
+    tensor: tract_ndarray::Array4<f32>,
+) -> Result<Vec<f32>, String> {
     let result = model
         .run(tvec!(tensor.into_tensor().into()))
         .map_err(|e| e.to_string())?;
@@ -633,6 +708,24 @@ fn embed(model: &RunnableModel, path: &Path, profile: ModelProfile) -> Result<Ve
 
 fn vector_norm(values: &[f32]) -> f32 {
     values.iter().map(|value| value * value).sum::<f32>().sqrt()
+}
+
+fn vector_literal(values: &[f32]) -> String {
+    let body = values
+        .iter()
+        .map(|value| format!("{value:.8}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{body}]")
+}
+
+fn row_to_db_task(row: &Row) -> DbTask {
+    DbTask {
+        id: row.get("id"),
+        task_type: row.get("taskType"),
+        image_id: row.get("imageId"),
+        item_id: row.get("itemId"),
+    }
 }
 
 fn percentile(samples: &[Duration], percentile: f64) -> Duration {
@@ -739,6 +832,19 @@ impl ImageSearchWorker {
         println!("profile={}", self.config.model.profile);
     }
 
+    fn health_db(&self) -> Result<(), String> {
+        let mut client = self.connect_db()?;
+        let row = client
+            .query_one("SELECT 1::INT AS ok", &[])
+            .map_err(|e| e.to_string())?;
+        let ok: i32 = row.get("ok");
+        println!("status=ok");
+        println!("database_connected={}", ok == 1);
+        println!("model_loaded=true");
+        println!("profile={}", self.config.model.profile);
+        Ok(())
+    }
+
     fn embed_image(&self, image_path: &Path) -> Result<(), String> {
         let (values, elapsed) = self.embed_image_values(image_path)?;
         let preview = values
@@ -807,6 +913,246 @@ impl ImageSearchWorker {
                 return Ok(());
             }
         }
+    }
+
+    fn run_db_worker(&self, once: bool, max_tasks: Option<usize>) -> Result<(), String> {
+        let mut client = self.connect_db()?;
+        println!("worker_status=started mode=db");
+        println!(
+            "poll_fallback_milliseconds={}",
+            self.config.worker.poll_fallback_milliseconds
+        );
+
+        let mut processed = 0usize;
+        loop {
+            let task = self.claim_db_task(&mut client)?;
+            let Some(task) = task else {
+                if once {
+                    println!("worker_status=idle_once_complete processed={processed}");
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(
+                    self.config.worker.poll_fallback_milliseconds,
+                ));
+                continue;
+            };
+
+            self.process_db_task(&mut client, task);
+            processed += 1;
+            if max_tasks.is_some_and(|limit| processed >= limit) {
+                println!("worker_status=max_tasks_complete processed={processed}");
+                return Ok(());
+            }
+            if once {
+                println!("worker_status=once_complete processed={processed}");
+                return Ok(());
+            }
+        }
+    }
+
+    fn connect_db(&self) -> Result<Client, String> {
+        if self.config.database.url.trim().is_empty() {
+            return Err("database.url is required for database worker mode".to_string());
+        }
+        Client::connect(&self.config.database.url, NoTls).map_err(|e| e.to_string())
+    }
+
+    fn claim_db_task(&self, client: &mut Client) -> Result<Option<DbTask>, String> {
+        let rows = client
+            .query(
+                r#"
+                UPDATE "ImageSearchTask"
+                SET
+                  "status" = 'running',
+                  "attempts" = "attempts" + 1,
+                  "lockedAt" = CURRENT_TIMESTAMP,
+                  "leaseUntil" = CURRENT_TIMESTAMP + INTERVAL '5 minutes',
+                  "updatedAt" = CURRENT_TIMESTAMP
+                WHERE "id" = (
+                  SELECT "id"
+                  FROM "ImageSearchTask"
+                  WHERE
+                    "modelProfile" = $1
+                    AND "modelSha256" = $2
+                    AND (
+                      "status" = 'pending'
+                      OR ("status" = 'running' AND "leaseUntil" < CURRENT_TIMESTAMP)
+                    )
+                  ORDER BY "createdAt" ASC
+                  FOR UPDATE SKIP LOCKED
+                  LIMIT 1
+                )
+                RETURNING "id", "taskType", "imageId", "itemId"
+                "#,
+                &[
+                    &self.config.model.profile,
+                    &self.config.model.expected_sha256.as_deref().unwrap_or(""),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(rows.first().map(row_to_db_task))
+    }
+
+    fn process_db_task(&self, client: &mut Client, task: DbTask) {
+        println!(
+            "task_status=started task_id={} task_type={}",
+            task.id, task.task_type
+        );
+        let result = self.process_db_task_inner(client, &task);
+        match result {
+            Ok(()) => println!("task_status=done task_id={}", task.id),
+            Err(error) => {
+                if let Err(write_error) = self.mark_db_task_failed(client, task.id, &error) {
+                    eprintln!(
+                        "task_status=failed task_id={} error={} failure_write_error={}",
+                        task.id, error, write_error
+                    );
+                } else {
+                    println!("task_status=failed task_id={} error={}", task.id, error);
+                }
+            }
+        }
+    }
+
+    fn process_db_task_inner(&self, client: &mut Client, task: &DbTask) -> Result<(), String> {
+        let image_url = self.load_image_url(client, task.image_id)?;
+        let image_bytes = self.download_image(&image_url)?;
+        let started = Instant::now();
+        let embedding = embed_image_bytes(&self.model, &image_bytes, self.profile)?;
+        let embedding_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let vector = vector_literal(&embedding);
+
+        match task.task_type.as_str() {
+            "index_item" => {
+                let item_id = task
+                    .item_id
+                    .ok_or_else(|| "index_item task missing itemId".to_string())?;
+                self.upsert_item_embedding(client, item_id, task.image_id, &vector)?;
+                self.mark_db_task_done(client, task.id, Some(&vector))?;
+            }
+            "query" => self.mark_db_task_done(client, task.id, Some(&vector))?,
+            _ => return Err(format!("unsupported taskType: {}", task.task_type)),
+        }
+        println!("embedding_ms={embedding_ms:.2}");
+        Ok(())
+    }
+
+    fn load_image_url(&self, client: &mut Client, image_id: i32) -> Result<String, String> {
+        let row = client
+            .query_opt(
+                r#"SELECT "url" FROM "Image" WHERE "id" = $1 AND "deletedAt" IS NULL"#,
+                &[&image_id],
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("image not found: {image_id}"))?;
+        Ok(row.get("url"))
+    }
+
+    fn download_image(&self, image_url: &str) -> Result<Vec<u8>, String> {
+        let response = reqwest::blocking::get(image_url)
+            .map_err(|e| format!("failed to download image: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "image download returned HTTP {}",
+                response.status()
+            ));
+        }
+        let bytes = response
+            .bytes()
+            .map_err(|e| format!("failed to read image response: {e}"))?;
+        if bytes.len() > self.config.image.max_bytes {
+            return Err(format!(
+                "downloaded image exceeds image.maxBytes: {} > {}",
+                bytes.len(),
+                self.config.image.max_bytes
+            ));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    fn upsert_item_embedding(
+        &self,
+        client: &mut Client,
+        item_id: i32,
+        image_id: i32,
+        vector: &str,
+    ) -> Result<(), String> {
+        client
+            .execute(
+                r#"
+                INSERT INTO "ItemImageEmbedding" (
+                  "itemId",
+                  "imageId",
+                  "embedding",
+                  "modelProfile",
+                  "modelSha256",
+                  "createdAt",
+                  "updatedAt"
+                )
+                VALUES ($1, $2, $3::vector, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT ("itemId", "modelProfile", "modelSha256")
+                DO UPDATE SET
+                  "imageId" = EXCLUDED."imageId",
+                  "embedding" = EXCLUDED."embedding",
+                  "updatedAt" = CURRENT_TIMESTAMP
+                "#,
+                &[
+                    &item_id,
+                    &image_id,
+                    &vector,
+                    &self.config.model.profile,
+                    &self.config.model.expected_sha256.as_deref().unwrap_or(""),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn mark_db_task_done(
+        &self,
+        client: &mut Client,
+        task_id: i32,
+        vector: Option<&str>,
+    ) -> Result<(), String> {
+        client
+            .execute(
+                r#"
+                UPDATE "ImageSearchTask"
+                SET
+                  "status" = 'done',
+                  "embedding" = COALESCE($2::vector, "embedding"),
+                  "error" = NULL,
+                  "leaseUntil" = NULL,
+                  "updatedAt" = CURRENT_TIMESTAMP
+                WHERE "id" = $1
+                "#,
+                &[&task_id, &vector],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn mark_db_task_failed(
+        &self,
+        client: &mut Client,
+        task_id: i32,
+        error: &str,
+    ) -> Result<(), String> {
+        client
+            .execute(
+                r#"
+                UPDATE "ImageSearchTask"
+                SET
+                  "status" = 'failed',
+                  "error" = $2,
+                  "leaseUntil" = NULL,
+                  "updatedAt" = CURRENT_TIMESTAMP
+                WHERE "id" = $1
+                "#,
+                &[&task_id, &error],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn process_local_task(&self, task_path: &Path, task: LocalTask) {
@@ -969,9 +1315,17 @@ fn main() -> Result<(), String> {
             let worker = ImageSearchWorker::load(&cli.config_path)?;
             worker.health();
         }
+        Command::HealthDb => {
+            let worker = ImageSearchWorker::load(&cli.config_path)?;
+            worker.health_db()?;
+        }
         Command::Worker { once, max_tasks } => {
             let worker = ImageSearchWorker::load(&cli.config_path)?;
             worker.run_local_worker(once, max_tasks)?;
+        }
+        Command::WorkerDb { once, max_tasks } => {
+            let worker = ImageSearchWorker::load(&cli.config_path)?;
+            worker.run_db_worker(once, max_tasks)?;
         }
     }
     Ok(())

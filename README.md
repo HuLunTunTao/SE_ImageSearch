@@ -55,6 +55,12 @@ cargo run --release -- health
 Loads YAML and the configured model, then prints basic readiness fields.
 
 ```bash
+cargo run --release -- health-db
+```
+
+Loads YAML and the configured model, then checks `database.url`.
+
+```bash
 cargo run --release -- embed-image --image /path/to/image.jpg
 ```
 
@@ -89,6 +95,15 @@ cargo run --release -- worker --once
 
 Successful task results include `dimensions`, `norm`, `embeddingMs`, and the
 full normalized `embedding` vector.
+
+```bash
+cargo run --release -- worker-db
+```
+
+Runs the PostgreSQL-backed worker used by the backend. It claims
+`ImageSearchTask` rows with `FOR UPDATE SKIP LOCKED`, downloads the image URL,
+generates a 512-dimensional normalized vector, and writes either
+`ItemImageEmbedding` or query-task `embedding` results.
 
 ```bash
 cargo run --release -- benchmark
