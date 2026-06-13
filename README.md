@@ -9,7 +9,9 @@ commit history to credit the original Rust visual-search work. See
 ## Current Scope
 
 - Loads configuration from YAML, following the same naming style as `SE_Backend`.
+- Loads the ONNX image encoder at startup through a small worker-style CLI.
 - Runs an isolated image-similarity benchmark over Stanford Online Products.
+- Generates a normalized embedding summary for a single local image.
 - Supports:
   - `mobileclip-s1`
   - `mobilenetv2`
@@ -43,7 +45,31 @@ Model and benchmark fields:
 - `benchmark.datasetRoot`: Stanford Online Products root containing `Ebay_test.txt`
 - `benchmark.maxClasses`: number of product classes to evaluate
 
-## Run
+## Commands
+
+```bash
+cargo run --release -- health
+```
+
+Loads YAML and the configured model, then prints basic readiness fields.
+
+```bash
+cargo run --release -- embed-image --image /path/to/image.jpg
+```
+
+Loads YAML and the configured model, embeds one local image, and prints:
+
+- embedding dimension
+- L2 norm after normalization
+- the first 8 vector values
+- embedding latency
+
+```bash
+cargo run --release -- benchmark
+```
+
+Runs the Stanford Online Products benchmark. If no subcommand is provided,
+`benchmark` is used for backward compatibility:
 
 ```bash
 cargo run --release -- --config config/config.development.yaml

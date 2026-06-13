@@ -237,6 +237,23 @@ struct Embedding {
     values: Vec<f32>,
 }
 
+enum Command {
+    Benchmark,
+    EmbedImage { image_path: PathBuf },
+    Health,
+}
+
+struct Cli {
+    config_path: PathBuf,
+    command: Command,
+}
+
+struct ImageSearchWorker {
+    config: AppConfig,
+    profile: ModelProfile,
+    model: RunnableModel,
+}
+
 #[derive(Clone, Copy)]
 enum ModelProfile {
     MobileClipS1,
@@ -261,24 +278,58 @@ impl ModelProfile {
 }
 
 fn usage(exit_code: i32) -> ! {
-    eprintln!("Usage: swe-image-search --config <config/config.development.yaml>");
+    eprintln!(
+        "Usage:
+  swe-image-search [--config <path>] benchmark
+  swe-image-search [--config <path>] embed-image --image <path>
+  swe-image-search [--config <path>] health
+
+If no subcommand is provided, benchmark is used."
+    );
     std::process::exit(exit_code);
 }
 
-fn parse_config_path() -> PathBuf {
+fn parse_cli() -> Cli {
     let mut args = env::args().skip(1);
     let mut config_path = None;
+    let mut command = None;
+
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => config_path = args.next().map(PathBuf::from),
             "--help" | "-h" => usage(0),
+            "benchmark" => command = Some(Command::Benchmark),
+            "health" => command = Some(Command::Health),
+            "embed-image" => {
+                let mut image_path = None;
+                while let Some(embed_arg) = args.next() {
+                    match embed_arg.as_str() {
+                        "--image" => image_path = args.next().map(PathBuf::from),
+                        "--help" | "-h" => usage(0),
+                        _ => {
+                            eprintln!("unknown embed-image argument: {embed_arg}");
+                            usage(1);
+                        }
+                    }
+                }
+                command = Some(Command::EmbedImage {
+                    image_path: image_path.unwrap_or_else(|| {
+                        eprintln!("embed-image requires --image <path>");
+                        usage(1);
+                    }),
+                });
+            }
             _ => {
                 eprintln!("unknown argument: {arg}");
                 usage(1);
             }
         }
     }
-    config_path.unwrap_or_else(|| PathBuf::from("config/config.development.yaml"))
+
+    Cli {
+        config_path: config_path.unwrap_or_else(|| PathBuf::from("config/config.development.yaml")),
+        command: command.unwrap_or(Command::Benchmark),
+    }
 }
 
 fn load_config(config_path: &Path) -> Result<AppConfig, String> {
@@ -392,6 +443,10 @@ fn embed(model: &RunnableModel, path: &Path, profile: ModelProfile) -> Result<Ve
     Ok(values)
 }
 
+fn vector_norm(values: &[f32]) -> f32 {
+    values.iter().map(|value| value * value).sum::<f32>().sqrt()
+}
+
 fn percentile(samples: &[Duration], percentile: f64) -> Duration {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
@@ -469,20 +524,107 @@ fn evaluate(
     )
 }
 
-fn main() -> Result<(), String> {
-    let config_path = parse_config_path();
-    let config = load_config(&config_path)?;
-    let profile = ModelProfile::parse(&config.model.profile)?;
-    let (gallery, queries) = load_samples(&config.benchmark)?;
+impl ImageSearchWorker {
+    fn load(config_path: &Path) -> Result<Self, String> {
+        let config = load_config(config_path)?;
+        let profile = ModelProfile::parse(&config.model.profile)?;
+        print_config_summary(&config);
+
+        let model_started = Instant::now();
+        let model = load_model(&config.model.model_path, profile).map_err(|e| e.to_string())?;
+        println!(
+            "model_load_ms={:.2}",
+            model_started.elapsed().as_secs_f64() * 1000.0
+        );
+
+        Ok(Self {
+            config,
+            profile,
+            model,
+        })
+    }
+
+    fn health(&self) {
+        println!("status=ok");
+        println!("model_loaded=true");
+        println!("model_path={}", self.config.model.model_path.display());
+        println!("profile={}", self.config.model.profile);
+    }
+
+    fn embed_image(&self, image_path: &Path) -> Result<(), String> {
+        let metadata = fs::metadata(image_path)
+            .map_err(|e| format!("failed to stat {}: {e}", image_path.display()))?;
+        if metadata.len() as usize > self.config.image.max_bytes {
+            return Err(format!(
+                "image exceeds image.maxBytes: {} > {}",
+                metadata.len(),
+                self.config.image.max_bytes
+            ));
+        }
+
+        let started = Instant::now();
+        let values = embed(&self.model, image_path, self.profile)?;
+        let elapsed = started.elapsed();
+        let preview = values
+            .iter()
+            .take(8)
+            .map(|value| format!("{value:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        println!("image={}", image_path.display());
+        println!("embedding_dimensions={}", values.len());
+        println!("embedding_norm={:.6}", vector_norm(&values));
+        println!("embedding_preview=[{preview}]");
+        println!("embedding_ms={:.2}", elapsed.as_secs_f64() * 1000.0);
+        Ok(())
+    }
+
+    fn benchmark(&self) -> Result<(), String> {
+        let (gallery, queries) = load_samples(&self.config.benchmark)?;
+        println!(
+            "classes={} gallery={} queries={}",
+            gallery.len(),
+            gallery.len(),
+            queries.len()
+        );
+
+        let (gallery_embeddings, mut embed_durations) =
+            embed_all(&self.model, &gallery, self.profile)?;
+        let (query_embeddings, query_durations) = embed_all(&self.model, &queries, self.profile)?;
+        embed_durations.extend(query_durations);
+
+        let (recall_1, recall_k, search_p50, search_p95) = evaluate(
+            &gallery_embeddings,
+            &query_embeddings,
+            self.config.search.top_k,
+        );
+        println!(
+            "embedding_dimensions={}",
+            gallery_embeddings[0].values.len()
+        );
+        println!(
+            "embedding_p50_ms={:.2} embedding_p95_ms={:.2}",
+            percentile(&embed_durations, 0.50).as_secs_f64() * 1000.0,
+            percentile(&embed_durations, 0.95).as_secs_f64() * 1000.0
+        );
+        println!(
+            "exact_search_p50_ms={:.3} exact_search_p95_ms={:.3}",
+            search_p50.as_secs_f64() * 1000.0,
+            search_p95.as_secs_f64() * 1000.0
+        );
+        println!(
+            "recall_at_1={recall_1:.4} recall_at_{}={recall_k:.4}",
+            self.config.search.top_k
+        );
+        Ok(())
+    }
+}
+
+fn print_config_summary(config: &AppConfig) {
     println!(
-        "env={} model={} profile={} log_level={} classes={} gallery={} queries={}",
-        config.app.env,
-        config.model.name,
-        config.model.profile,
-        config.logger.level,
-        gallery.len(),
-        gallery.len(),
-        queries.len()
+        "env={} model={} profile={} log_level={}",
+        config.app.env, config.model.name, config.model.profile, config.logger.level
     );
     println!(
         "database_configured={} image_max_bytes={} allowed_mimes={} storage_provider={} cos_bucket_configured={} cos_region_configured={} cos_prefix={} cos_public_base_url_configured={} temp_dir={} inference_concurrency={}",
@@ -506,37 +648,15 @@ fn main() -> Result<(), String> {
     if let Some(sha256) = &config.model.expected_sha256 {
         println!("model_expected_sha256={sha256}");
     }
+}
 
-    let model_started = Instant::now();
-    let model = load_model(&config.model.model_path, profile).map_err(|e| e.to_string())?;
-    println!(
-        "model_load_ms={:.2}",
-        model_started.elapsed().as_secs_f64() * 1000.0
-    );
-
-    let (gallery_embeddings, mut embed_durations) = embed_all(&model, &gallery, profile)?;
-    let (query_embeddings, query_durations) = embed_all(&model, &queries, profile)?;
-    embed_durations.extend(query_durations);
-
-    let (recall_1, recall_k, search_p50, search_p95) =
-        evaluate(&gallery_embeddings, &query_embeddings, config.search.top_k);
-    println!(
-        "embedding_dimensions={}",
-        gallery_embeddings[0].values.len()
-    );
-    println!(
-        "embedding_p50_ms={:.2} embedding_p95_ms={:.2}",
-        percentile(&embed_durations, 0.50).as_secs_f64() * 1000.0,
-        percentile(&embed_durations, 0.95).as_secs_f64() * 1000.0
-    );
-    println!(
-        "exact_search_p50_ms={:.3} exact_search_p95_ms={:.3}",
-        search_p50.as_secs_f64() * 1000.0,
-        search_p95.as_secs_f64() * 1000.0
-    );
-    println!(
-        "recall_at_1={recall_1:.4} recall_at_{}={recall_k:.4}",
-        config.search.top_k
-    );
+fn main() -> Result<(), String> {
+    let cli = parse_cli();
+    let worker = ImageSearchWorker::load(&cli.config_path)?;
+    match cli.command {
+        Command::Benchmark => worker.benchmark()?,
+        Command::EmbedImage { image_path } => worker.embed_image(&image_path)?,
+        Command::Health => worker.health(),
+    }
     Ok(())
 }
