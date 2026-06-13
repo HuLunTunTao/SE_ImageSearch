@@ -37,6 +37,8 @@ image:
 
 worker:
   tempDir: /tmp/swe-image-search
+  taskDir: /tmp/swe-image-search/tasks
+  pollFallbackMilliseconds: 1000
   inferenceConcurrency: 1
 
 logger:

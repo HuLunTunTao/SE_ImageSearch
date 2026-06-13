@@ -1,10 +1,11 @@
 use image::imageops::FilterType;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tract_onnx::prelude::*;
 
 type RunnableModel = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
@@ -112,6 +113,10 @@ struct SearchSection {
 struct WorkerSection {
     #[serde(default = "default_temp_dir")]
     temp_dir: PathBuf,
+    #[serde(default = "default_task_dir")]
+    task_dir: PathBuf,
+    #[serde(default = "default_poll_fallback_milliseconds")]
+    poll_fallback_milliseconds: u64,
     #[serde(default = "default_one")]
     inference_concurrency: usize,
 }
@@ -170,6 +175,8 @@ impl Default for WorkerSection {
     fn default() -> Self {
         Self {
             temp_dir: default_temp_dir(),
+            task_dir: default_task_dir(),
+            poll_fallback_milliseconds: default_poll_fallback_milliseconds(),
             inference_concurrency: default_one(),
         }
     }
@@ -218,6 +225,14 @@ fn default_temp_dir() -> PathBuf {
     PathBuf::from("/tmp/swe-image-search")
 }
 
+fn default_task_dir() -> PathBuf {
+    PathBuf::from("/tmp/swe-image-search/tasks")
+}
+
+fn default_poll_fallback_milliseconds() -> u64 {
+    1000
+}
+
 fn default_one() -> usize {
     1
 }
@@ -239,8 +254,17 @@ struct Embedding {
 
 enum Command {
     Benchmark,
-    EmbedImage { image_path: PathBuf },
+    EnqueueLocal {
+        image_path: PathBuf,
+    },
+    EmbedImage {
+        image_path: PathBuf,
+    },
     Health,
+    Worker {
+        once: bool,
+        max_tasks: Option<usize>,
+    },
 }
 
 struct Cli {
@@ -252,6 +276,35 @@ struct ImageSearchWorker {
     config: AppConfig,
     profile: ModelProfile,
     model: RunnableModel,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalTask {
+    task_id: String,
+    image_path: PathBuf,
+    output_path: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalTaskSuccess {
+    task_id: String,
+    image_path: PathBuf,
+    status: String,
+    dimensions: usize,
+    norm: f32,
+    embedding_ms: f64,
+    embedding: Vec<f32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalTaskFailure {
+    task_id: String,
+    image_path: PathBuf,
+    status: String,
+    error: String,
 }
 
 #[derive(Clone, Copy)]
@@ -281,8 +334,10 @@ fn usage(exit_code: i32) -> ! {
     eprintln!(
         "Usage:
   swe-image-search [--config <path>] benchmark
+  swe-image-search [--config <path>] enqueue-local --image <path>
   swe-image-search [--config <path>] embed-image --image <path>
   swe-image-search [--config <path>] health
+  swe-image-search [--config <path>] worker [--once] [--max-tasks <n>]
 
 If no subcommand is provided, benchmark is used."
     );
@@ -300,6 +355,25 @@ fn parse_cli() -> Cli {
             "--help" | "-h" => usage(0),
             "benchmark" => command = Some(Command::Benchmark),
             "health" => command = Some(Command::Health),
+            "enqueue-local" => {
+                let mut image_path = None;
+                while let Some(enqueue_arg) = args.next() {
+                    match enqueue_arg.as_str() {
+                        "--image" => image_path = args.next().map(PathBuf::from),
+                        "--help" | "-h" => usage(0),
+                        _ => {
+                            eprintln!("unknown enqueue-local argument: {enqueue_arg}");
+                            usage(1);
+                        }
+                    }
+                }
+                command = Some(Command::EnqueueLocal {
+                    image_path: image_path.unwrap_or_else(|| {
+                        eprintln!("enqueue-local requires --image <path>");
+                        usage(1);
+                    }),
+                });
+            }
             "embed-image" => {
                 let mut image_path = None;
                 while let Some(embed_arg) = args.next() {
@@ -319,6 +393,31 @@ fn parse_cli() -> Cli {
                     }),
                 });
             }
+            "worker" => {
+                let mut once = false;
+                let mut max_tasks = None;
+                while let Some(worker_arg) = args.next() {
+                    match worker_arg.as_str() {
+                        "--once" => once = true,
+                        "--max-tasks" => {
+                            let value = args.next().unwrap_or_else(|| {
+                                eprintln!("worker --max-tasks requires a positive integer");
+                                usage(1);
+                            });
+                            max_tasks = Some(value.parse::<usize>().unwrap_or_else(|e| {
+                                eprintln!("invalid worker --max-tasks value: {e}");
+                                usage(1);
+                            }));
+                        }
+                        "--help" | "-h" => usage(0),
+                        _ => {
+                            eprintln!("unknown worker argument: {worker_arg}");
+                            usage(1);
+                        }
+                    }
+                }
+                command = Some(Command::Worker { once, max_tasks });
+            }
             _ => {
                 eprintln!("unknown argument: {arg}");
                 usage(1);
@@ -337,6 +436,95 @@ fn load_config(config_path: &Path) -> Result<AppConfig, String> {
         .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
     serde_yaml::from_str(&contents)
         .map_err(|e| format!("failed to parse {}: {e}", config_path.display()))
+}
+
+fn pending_dir(config: &AppConfig) -> PathBuf {
+    config.worker.task_dir.join("pending")
+}
+
+fn done_dir(config: &AppConfig) -> PathBuf {
+    config.worker.task_dir.join("done")
+}
+
+fn failed_dir(config: &AppConfig) -> PathBuf {
+    config.worker.task_dir.join("failed")
+}
+
+fn ensure_task_dirs(config: &AppConfig) -> Result<(), String> {
+    for path in [pending_dir(config), done_dir(config), failed_dir(config)] {
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn unique_task_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("local-{}-{nanos}", std::process::id())
+}
+
+fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let tmp_path = path.with_extension("json.tmp");
+    let contents = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    fs::write(&tmp_path, contents)
+        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        format!(
+            "failed to rename {} to {}: {e}",
+            tmp_path.display(),
+            path.display()
+        )
+    })
+}
+
+fn enqueue_local_task(config: &AppConfig, image_path: &Path) -> Result<LocalTask, String> {
+    ensure_task_dirs(config)?;
+    let task_id = unique_task_id();
+    let task = LocalTask {
+        task_id: task_id.clone(),
+        image_path: image_path.to_path_buf(),
+        output_path: done_dir(config).join(format!("{task_id}.json")),
+    };
+    let task_path = pending_dir(config).join(format!("{task_id}.json"));
+    write_json_atomically(&task_path, &task)?;
+    Ok(task)
+}
+
+fn next_pending_task(config: &AppConfig) -> Result<Option<(PathBuf, LocalTask)>, String> {
+    let pending = pending_dir(config);
+    let entries = match fs::read_dir(&pending) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read {}: {e}", pending.display())),
+    };
+
+    let mut task_paths = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect::<Vec<_>>();
+    task_paths.sort();
+
+    let Some(task_path) = task_paths.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let contents = fs::read_to_string(&task_path)
+        .map_err(|e| format!("failed to read {}: {e}", task_path.display()))?;
+    let task = serde_json::from_str::<LocalTask>(&contents)
+        .map_err(|e| format!("failed to parse {}: {e}", task_path.display()))?;
+    Ok(Some((task_path, task)))
 }
 
 fn load_samples(config: &BenchmarkSection) -> Result<(Vec<Sample>, Vec<Sample>), String> {
@@ -552,19 +740,7 @@ impl ImageSearchWorker {
     }
 
     fn embed_image(&self, image_path: &Path) -> Result<(), String> {
-        let metadata = fs::metadata(image_path)
-            .map_err(|e| format!("failed to stat {}: {e}", image_path.display()))?;
-        if metadata.len() as usize > self.config.image.max_bytes {
-            return Err(format!(
-                "image exceeds image.maxBytes: {} > {}",
-                metadata.len(),
-                self.config.image.max_bytes
-            ));
-        }
-
-        let started = Instant::now();
-        let values = embed(&self.model, image_path, self.profile)?;
-        let elapsed = started.elapsed();
+        let (values, elapsed) = self.embed_image_values(image_path)?;
         let preview = values
             .iter()
             .take(8)
@@ -578,6 +754,121 @@ impl ImageSearchWorker {
         println!("embedding_preview=[{preview}]");
         println!("embedding_ms={:.2}", elapsed.as_secs_f64() * 1000.0);
         Ok(())
+    }
+
+    fn embed_image_values(&self, image_path: &Path) -> Result<(Vec<f32>, Duration), String> {
+        let metadata = fs::metadata(image_path)
+            .map_err(|e| format!("failed to stat {}: {e}", image_path.display()))?;
+        if metadata.len() as usize > self.config.image.max_bytes {
+            return Err(format!(
+                "image exceeds image.maxBytes: {} > {}",
+                metadata.len(),
+                self.config.image.max_bytes
+            ));
+        }
+
+        let started = Instant::now();
+        let values = embed(&self.model, image_path, self.profile)?;
+        let elapsed = started.elapsed();
+        Ok((values, elapsed))
+    }
+
+    fn run_local_worker(&self, once: bool, max_tasks: Option<usize>) -> Result<(), String> {
+        ensure_task_dirs(&self.config)?;
+        println!("worker_status=started");
+        println!("task_dir={}", self.config.worker.task_dir.display());
+        println!(
+            "poll_fallback_milliseconds={}",
+            self.config.worker.poll_fallback_milliseconds
+        );
+
+        let mut processed = 0usize;
+        loop {
+            let Some((task_path, task)) = next_pending_task(&self.config)? else {
+                if once {
+                    println!("worker_status=idle_once_complete processed={processed}");
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(
+                    self.config.worker.poll_fallback_milliseconds,
+                ));
+                continue;
+            };
+
+            self.process_local_task(&task_path, task);
+            processed += 1;
+
+            if max_tasks.is_some_and(|limit| processed >= limit) {
+                println!("worker_status=max_tasks_complete processed={processed}");
+                return Ok(());
+            }
+            if once {
+                println!("worker_status=once_complete processed={processed}");
+                return Ok(());
+            }
+        }
+    }
+
+    fn process_local_task(&self, task_path: &Path, task: LocalTask) {
+        println!("task_status=started task_id={}", task.task_id);
+        let result = self
+            .embed_image_values(&task.image_path)
+            .and_then(|(embedding, elapsed)| {
+                let success = LocalTaskSuccess {
+                    task_id: task.task_id.clone(),
+                    image_path: task.image_path.clone(),
+                    status: "done".to_string(),
+                    dimensions: embedding.len(),
+                    norm: vector_norm(&embedding),
+                    embedding_ms: elapsed.as_secs_f64() * 1000.0,
+                    embedding,
+                };
+                write_json_atomically(&task.output_path, &success)
+            });
+
+        match result {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(task_path) {
+                    eprintln!(
+                        "task_status=done task_id={} remove_pending_error={e}",
+                        task.task_id
+                    );
+                } else {
+                    println!(
+                        "task_status=done task_id={} output_path={}",
+                        task.task_id,
+                        task.output_path.display()
+                    );
+                }
+            }
+            Err(error) => {
+                let failure = LocalTaskFailure {
+                    task_id: task.task_id.clone(),
+                    image_path: task.image_path.clone(),
+                    status: "failed".to_string(),
+                    error,
+                };
+                let failure_path = failed_dir(&self.config).join(format!("{}.json", task.task_id));
+                if let Err(e) = write_json_atomically(&failure_path, &failure) {
+                    eprintln!(
+                        "task_status=failed task_id={} failure_write_error={e}",
+                        task.task_id
+                    );
+                }
+                if let Err(e) = fs::remove_file(task_path) {
+                    eprintln!(
+                        "task_status=failed task_id={} remove_pending_error={e}",
+                        task.task_id
+                    );
+                } else {
+                    println!(
+                        "task_status=failed task_id={} failure_path={}",
+                        task.task_id,
+                        failure_path.display()
+                    );
+                }
+            }
+        }
     }
 
     fn benchmark(&self) -> Result<(), String> {
@@ -639,6 +930,11 @@ fn print_config_summary(config: &AppConfig) {
         config.worker.temp_dir.display(),
         config.worker.inference_concurrency
     );
+    println!(
+        "task_dir={} poll_fallback_milliseconds={}",
+        config.worker.task_dir.display(),
+        config.worker.poll_fallback_milliseconds
+    );
     if let Some(source) = &config.model.source {
         println!("model_source={source}");
     }
@@ -652,11 +948,31 @@ fn print_config_summary(config: &AppConfig) {
 
 fn main() -> Result<(), String> {
     let cli = parse_cli();
-    let worker = ImageSearchWorker::load(&cli.config_path)?;
     match cli.command {
-        Command::Benchmark => worker.benchmark()?,
-        Command::EmbedImage { image_path } => worker.embed_image(&image_path)?,
-        Command::Health => worker.health(),
+        Command::EnqueueLocal { image_path } => {
+            let config = load_config(&cli.config_path)?;
+            let task = enqueue_local_task(&config, &image_path)?;
+            println!("task_status=enqueued");
+            println!("task_id={}", task.task_id);
+            println!("image_path={}", task.image_path.display());
+            println!("output_path={}", task.output_path.display());
+        }
+        Command::Benchmark => {
+            let worker = ImageSearchWorker::load(&cli.config_path)?;
+            worker.benchmark()?;
+        }
+        Command::EmbedImage { image_path } => {
+            let worker = ImageSearchWorker::load(&cli.config_path)?;
+            worker.embed_image(&image_path)?;
+        }
+        Command::Health => {
+            let worker = ImageSearchWorker::load(&cli.config_path)?;
+            worker.health();
+        }
+        Command::Worker { once, max_tasks } => {
+            let worker = ImageSearchWorker::load(&cli.config_path)?;
+            worker.run_local_worker(once, max_tasks)?;
+        }
     }
     Ok(())
 }

@@ -12,6 +12,7 @@ commit history to credit the original Rust visual-search work. See
 - Loads the ONNX image encoder at startup through a small worker-style CLI.
 - Runs an isolated image-similarity benchmark over Stanford Online Products.
 - Generates a normalized embedding summary for a single local image.
+- Processes local JSON embedding tasks from a file-system queue.
 - Supports:
   - `mobileclip-s1`
   - `mobilenetv2`
@@ -63,6 +64,31 @@ Loads YAML and the configured model, embeds one local image, and prints:
 - L2 norm after normalization
 - the first 8 vector values
 - embedding latency
+
+```bash
+cargo run --release -- enqueue-local --image /path/to/image.jpg
+```
+
+Creates a local JSON task under `worker.taskDir/pending/`.
+
+```bash
+cargo run --release -- worker
+```
+
+Runs a long-lived local worker. It loads the model once, then polls:
+
+- `worker.taskDir/pending/*.json`
+- successful results to `worker.taskDir/done/<taskId>.json`
+- failures to `worker.taskDir/failed/<taskId>.json`
+
+For one-shot local verification:
+
+```bash
+cargo run --release -- worker --once
+```
+
+Successful task results include `dimensions`, `norm`, `embeddingMs`, and the
+full normalized `embedding` vector.
 
 ```bash
 cargo run --release -- benchmark
