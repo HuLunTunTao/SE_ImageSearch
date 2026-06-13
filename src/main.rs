@@ -1120,19 +1120,37 @@ impl ImageSearchWorker {
         task_id: i32,
         vector: Option<&str>,
     ) -> Result<(), String> {
+        if let Some(vector_literal) = vector {
+            client
+                .execute(
+                    r#"
+                    UPDATE "ImageSearchTask"
+                    SET
+                      "status" = 'done',
+                      "embedding" = $2::vector,
+                      "error" = NULL,
+                      "leaseUntil" = NULL,
+                      "updatedAt" = CURRENT_TIMESTAMP
+                    WHERE "id" = $1
+                    "#,
+                    &[&task_id, &vector_literal],
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+
         client
             .execute(
                 r#"
                 UPDATE "ImageSearchTask"
                 SET
                   "status" = 'done',
-                  "embedding" = COALESCE($2::vector, "embedding"),
                   "error" = NULL,
                   "leaseUntil" = NULL,
                   "updatedAt" = CURRENT_TIMESTAMP
                 WHERE "id" = $1
                 "#,
-                &[&task_id, &vector],
+                &[&task_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
