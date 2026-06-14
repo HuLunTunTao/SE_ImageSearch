@@ -42,6 +42,10 @@ worker:
   taskDir: /tmp/swe-image-search/tasks
   pollFallbackMilliseconds: 1000
   inferenceConcurrency: 1
+  leaseSeconds: 300
+  maxAttempts: 4
+  retryBackoffSeconds: [30, 300, 1800]
+  queryRetryBackoffSeconds: [1, 3, 5]
 
 logger:
   level: info

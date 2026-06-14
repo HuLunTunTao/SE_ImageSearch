@@ -39,6 +39,9 @@
 - 使用 MobileCLIP-S1 image encoder，输出 512 维归一化向量。
 - 使用 pgvector 精确检索，当前数据量不启用 HNSW。
 - Worker 使用 `FOR UPDATE SKIP LOCKED` 和任务租约领取任务。
+- Worker 优先领取 `query` 任务，避免批量建索引阻塞同步识图搜索。
+- 瞬时网络或数据库错误按退避时间重试，永久错误直接标记失败。
+- 处理 `index_item` 前会检查任务图片是否仍为商品当前首图，旧任务直接跳过。
 - 单进程、单模型、单执行槽，避免与后端争抢服务器资源。
 - 模型文件、数据集、图片、生产配置和数据库密码均不进入 Git。
 
@@ -78,6 +81,10 @@ cp config/config.example.yaml config/config.development.yaml
 - `worker.taskDir`：本地队列目录。
 - `worker.pollFallbackMilliseconds`：数据库或本地队列轮询间隔。
 - `worker.inferenceConcurrency`：当前应保持为 `1`。
+- `worker.leaseSeconds`：任务领取后的租约时长。
+- `worker.maxAttempts`：包含首次执行在内的最大尝试次数。
+- `worker.retryBackoffSeconds`：建索引任务失败后的退避秒数序列。
+- `worker.queryRetryBackoffSeconds`：查询任务失败后的短退避秒数序列。
 
 不要提交 `config/config.production.yaml` 或任何真实密码。
 
@@ -137,8 +144,10 @@ Worker 处理两种 `ImageSearchTask.taskType`：
 - `index_item`：为商品首图生成向量，并 upsert 到 `ItemImageEmbedding`。
 - `query`：为用户搜索图片生成向量，并写回 `ImageSearchTask.embedding`。
 
-任务状态包括 `pending`、`running`、`done`、`failed`。单个任务失败时，Worker
-会记录错误并继续运行，不会退出常驻进程。
+任务状态包括 `pending`、`running`、`done`、`failed`。查询任务比建索引任务优先；
+可重试错误会保持 `running` 并通过未来的 `leaseUntil` 延迟重试，达到最大尝试
+次数或遇到永久错误后才标记 `failed`。过期的商品首图任务会标记 `done` 并跳过，
+不会覆盖当前首图向量。单个任务失败时 Worker 会继续运行，不会退出常驻进程。
 
 ## 生产部署现状
 

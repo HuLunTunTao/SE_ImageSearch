@@ -123,6 +123,14 @@ struct WorkerSection {
     poll_fallback_milliseconds: u64,
     #[serde(default = "default_one")]
     inference_concurrency: usize,
+    #[serde(default = "default_lease_seconds")]
+    lease_seconds: u64,
+    #[serde(default = "default_max_attempts")]
+    max_attempts: usize,
+    #[serde(default = "default_retry_backoff_seconds")]
+    retry_backoff_seconds: Vec<u64>,
+    #[serde(default = "default_query_retry_backoff_seconds")]
+    query_retry_backoff_seconds: Vec<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,6 +190,10 @@ impl Default for WorkerSection {
             task_dir: default_task_dir(),
             poll_fallback_milliseconds: default_poll_fallback_milliseconds(),
             inference_concurrency: default_one(),
+            lease_seconds: default_lease_seconds(),
+            max_attempts: default_max_attempts(),
+            retry_backoff_seconds: default_retry_backoff_seconds(),
+            query_retry_backoff_seconds: default_query_retry_backoff_seconds(),
         }
     }
 }
@@ -243,6 +255,22 @@ fn default_poll_fallback_milliseconds() -> u64 {
 
 fn default_one() -> usize {
     1
+}
+
+fn default_lease_seconds() -> u64 {
+    300
+}
+
+fn default_max_attempts() -> usize {
+    4
+}
+
+fn default_retry_backoff_seconds() -> Vec<u64> {
+    vec![30, 300, 1800]
+}
+
+fn default_query_retry_backoff_seconds() -> Vec<u64> {
+    vec![1, 3, 5]
 }
 
 fn default_log_level() -> String {
@@ -325,6 +353,35 @@ struct DbTask {
     task_type: String,
     image_id: i32,
     item_id: Option<i32>,
+    attempts: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbTaskErrorKind {
+    Retryable,
+    Permanent,
+}
+
+#[derive(Debug)]
+struct DbTaskError {
+    kind: DbTaskErrorKind,
+    message: String,
+}
+
+impl DbTaskError {
+    fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            kind: DbTaskErrorKind::Retryable,
+            message: message.into(),
+        }
+    }
+
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            kind: DbTaskErrorKind::Permanent,
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -731,7 +788,23 @@ fn row_to_db_task(row: &Row) -> DbTask {
         task_type: row.get("taskType"),
         image_id: row.get("imageId"),
         item_id: row.get("itemId"),
+        attempts: row.get("attempts"),
     }
+}
+
+fn retry_delay_seconds(schedule: &[u64], attempts: i32) -> u64 {
+    let index = usize::try_from(attempts.saturating_sub(1)).unwrap_or_default();
+    schedule
+        .get(index)
+        .or_else(|| schedule.last())
+        .copied()
+        .unwrap_or(1)
+}
+
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
 }
 
 fn percentile(samples: &[Duration], percentile: f64) -> Duration {
@@ -972,7 +1045,7 @@ impl ImageSearchWorker {
                   "status" = 'running',
                   "attempts" = "attempts" + 1,
                   "lockedAt" = CURRENT_TIMESTAMP,
-                  "leaseUntil" = CURRENT_TIMESTAMP + INTERVAL '5 minutes',
+                  "leaseUntil" = CURRENT_TIMESTAMP + ($3::bigint * INTERVAL '1 second'),
                   "updatedAt" = CURRENT_TIMESTAMP
                 WHERE "id" = (
                   SELECT "id"
@@ -984,15 +1057,19 @@ impl ImageSearchWorker {
                       "status" = 'pending'
                       OR ("status" = 'running' AND "leaseUntil" < CURRENT_TIMESTAMP)
                     )
-                  ORDER BY "createdAt" ASC
+                  ORDER BY
+                    CASE WHEN "taskType" = 'query' THEN 0 ELSE 1 END,
+                    "createdAt" ASC,
+                    "id" ASC
                   FOR UPDATE SKIP LOCKED
                   LIMIT 1
                 )
-                RETURNING "id", "taskType", "imageId", "itemId"
+                RETURNING "id", "taskType", "imageId", "itemId", "attempts"
                 "#,
                 &[
                     &self.config.model.profile,
                     &self.config.model.expected_sha256.as_deref().unwrap_or(""),
+                    &(self.config.worker.lease_seconds as i64),
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1008,23 +1085,62 @@ impl ImageSearchWorker {
         match result {
             Ok(()) => println!("task_status=done task_id={}", task.id),
             Err(error) => {
-                if let Err(write_error) = self.mark_db_task_failed(client, task.id, &error) {
+                let can_retry = error.kind == DbTaskErrorKind::Retryable
+                    && usize::try_from(task.attempts).unwrap_or(usize::MAX)
+                        < self.config.worker.max_attempts;
+                if can_retry {
+                    let schedule = if task.task_type == "query" {
+                        &self.config.worker.query_retry_backoff_seconds
+                    } else {
+                        &self.config.worker.retry_backoff_seconds
+                    };
+                    let delay_seconds = retry_delay_seconds(schedule, task.attempts);
+                    if let Err(write_error) =
+                        self.mark_db_task_retry(client, task.id, &error.message, delay_seconds)
+                    {
+                        eprintln!(
+                            "task_status=retry_schedule_failed task_id={} error={} failure_write_error={}",
+                            task.id, error.message, write_error
+                        );
+                    } else {
+                        println!(
+                            "task_status=retry_scheduled task_id={} attempts={} delay_seconds={} error={}",
+                            task.id, task.attempts, delay_seconds, error.message
+                        );
+                    }
+                } else if let Err(write_error) =
+                    self.mark_db_task_failed(client, task.id, &error.message)
+                {
                     eprintln!(
                         "task_status=failed task_id={} error={} failure_write_error={}",
-                        task.id, error, write_error
+                        task.id, error.message, write_error
                     );
                 } else {
-                    println!("task_status=failed task_id={} error={}", task.id, error);
+                    println!(
+                        "task_status=failed task_id={} attempts={} error={}",
+                        task.id, task.attempts, error.message
+                    );
                 }
             }
         }
     }
 
-    fn process_db_task_inner(&self, client: &mut Client, task: &DbTask) -> Result<(), String> {
+    fn process_db_task_inner(&self, client: &mut Client, task: &DbTask) -> Result<(), DbTaskError> {
+        if task.task_type == "index_item" && !self.is_current_item_image(client, task)? {
+            self.mark_db_task_done(client, task.id, None)
+                .map_err(DbTaskError::retryable)?;
+            println!(
+                "task_status=stale_skipped task_id={} item_id={:?} image_id={}",
+                task.id, task.item_id, task.image_id
+            );
+            return Ok(());
+        }
+
         let image_url = self.load_image_url(client, task.image_id)?;
         let image_bytes = self.download_image(&image_url)?;
         let started = Instant::now();
-        let embedding = embed_image_bytes(&self.model, &image_bytes, self.profile)?;
+        let embedding = embed_image_bytes(&self.model, &image_bytes, self.profile)
+            .map_err(DbTaskError::permanent)?;
         let embedding_ms = started.elapsed().as_secs_f64() * 1000.0;
         let vector = vector_literal(&embedding);
 
@@ -1032,46 +1148,74 @@ impl ImageSearchWorker {
             "index_item" => {
                 let item_id = task
                     .item_id
-                    .ok_or_else(|| "index_item task missing itemId".to_string())?;
+                    .ok_or_else(|| DbTaskError::permanent("index_item task missing itemId"))?;
                 self.upsert_item_embedding(client, item_id, task.image_id, &vector)?;
-                self.mark_db_task_done(client, task.id, Some(&vector))?;
+                self.mark_db_task_done(client, task.id, Some(&vector))
+                    .map_err(DbTaskError::retryable)?;
             }
-            "query" => self.mark_db_task_done(client, task.id, Some(&vector))?,
-            _ => return Err(format!("unsupported taskType: {}", task.task_type)),
+            "query" => self
+                .mark_db_task_done(client, task.id, Some(&vector))
+                .map_err(DbTaskError::retryable)?,
+            _ => {
+                return Err(DbTaskError::permanent(format!(
+                    "unsupported taskType: {}",
+                    task.task_type
+                )));
+            }
         }
         println!("embedding_ms={embedding_ms:.2}");
         Ok(())
     }
 
-    fn load_image_url(&self, client: &mut Client, image_id: i32) -> Result<String, String> {
+    fn is_current_item_image(
+        &self,
+        client: &mut Client,
+        task: &DbTask,
+    ) -> Result<bool, DbTaskError> {
+        let item_id = task
+            .item_id
+            .ok_or_else(|| DbTaskError::permanent("index_item task missing itemId"))?;
+        let row = client
+            .query_opt(
+                r#"SELECT "imageIds"[1] AS "firstImageId" FROM "Item" WHERE "id" = $1"#,
+                &[&item_id],
+            )
+            .map_err(|e| DbTaskError::retryable(e.to_string()))?;
+        let current_image_id = row.and_then(|row| row.get::<_, Option<i32>>("firstImageId"));
+        Ok(current_image_id == Some(task.image_id))
+    }
+
+    fn load_image_url(&self, client: &mut Client, image_id: i32) -> Result<String, DbTaskError> {
         let row = client
             .query_opt(
                 r#"SELECT "url" FROM "Image" WHERE "id" = $1 AND "deletedAt" IS NULL"#,
                 &[&image_id],
             )
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("image not found: {image_id}"))?;
+            .map_err(|e| DbTaskError::retryable(e.to_string()))?
+            .ok_or_else(|| DbTaskError::permanent(format!("image not found: {image_id}")))?;
         Ok(row.get("url"))
     }
 
-    fn download_image(&self, image_url: &str) -> Result<Vec<u8>, String> {
+    fn download_image(&self, image_url: &str) -> Result<Vec<u8>, DbTaskError> {
         let response = reqwest::blocking::get(image_url)
-            .map_err(|e| format!("failed to download image: {e}"))?;
+            .map_err(|e| DbTaskError::retryable(format!("failed to download image: {e}")))?;
         if !response.status().is_success() {
-            return Err(format!(
-                "image download returned HTTP {}",
-                response.status()
-            ));
+            let message = format!("image download returned HTTP {}", response.status());
+            return Err(if is_retryable_http_status(response.status()) {
+                DbTaskError::retryable(message)
+            } else {
+                DbTaskError::permanent(message)
+            });
         }
         let bytes = response
             .bytes()
-            .map_err(|e| format!("failed to read image response: {e}"))?;
+            .map_err(|e| DbTaskError::retryable(format!("failed to read image response: {e}")))?;
         if bytes.len() > self.config.image.max_bytes {
-            return Err(format!(
+            return Err(DbTaskError::permanent(format!(
                 "downloaded image exceeds image.maxBytes: {} > {}",
                 bytes.len(),
                 self.config.image.max_bytes
-            ));
+            )));
         }
         Ok(bytes.to_vec())
     }
@@ -1082,7 +1226,7 @@ impl ImageSearchWorker {
         item_id: i32,
         image_id: i32,
         vector: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), DbTaskError> {
         client
             .execute(
                 r#"
@@ -1110,7 +1254,7 @@ impl ImageSearchWorker {
                     &self.config.model.expected_sha256.as_deref().unwrap_or(""),
                 ],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| DbTaskError::retryable(e.to_string()))?;
         Ok(())
     }
 
@@ -1129,6 +1273,7 @@ impl ImageSearchWorker {
                       "status" = 'done',
                       "embedding" = $2::text::vector,
                       "error" = NULL,
+                      "lockedAt" = NULL,
                       "leaseUntil" = NULL,
                       "updatedAt" = CURRENT_TIMESTAMP
                     WHERE "id" = $1
@@ -1146,6 +1291,7 @@ impl ImageSearchWorker {
                 SET
                   "status" = 'done',
                   "error" = NULL,
+                  "lockedAt" = NULL,
                   "leaseUntil" = NULL,
                   "updatedAt" = CURRENT_TIMESTAMP
                 WHERE "id" = $1
@@ -1169,11 +1315,37 @@ impl ImageSearchWorker {
                 SET
                   "status" = 'failed',
                   "error" = $2,
+                  "lockedAt" = NULL,
                   "leaseUntil" = NULL,
                   "updatedAt" = CURRENT_TIMESTAMP
                 WHERE "id" = $1
                 "#,
                 &[&task_id, &error],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn mark_db_task_retry(
+        &self,
+        client: &mut Client,
+        task_id: i32,
+        error: &str,
+        delay_seconds: u64,
+    ) -> Result<(), String> {
+        client
+            .execute(
+                r#"
+                UPDATE "ImageSearchTask"
+                SET
+                  "status" = 'running',
+                  "error" = $2,
+                  "lockedAt" = NULL,
+                  "leaseUntil" = CURRENT_TIMESTAMP + ($3::bigint * INTERVAL '1 second'),
+                  "updatedAt" = CURRENT_TIMESTAMP
+                WHERE "id" = $1
+                "#,
+                &[&task_id, &error, &(delay_seconds as i64)],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -1301,9 +1473,13 @@ fn print_config_summary(config: &AppConfig) {
         config.worker.inference_concurrency
     );
     println!(
-        "task_dir={} poll_fallback_milliseconds={}",
+        "task_dir={} poll_fallback_milliseconds={} lease_seconds={} max_attempts={} retry_backoff_seconds={:?} query_retry_backoff_seconds={:?}",
         config.worker.task_dir.display(),
-        config.worker.poll_fallback_milliseconds
+        config.worker.poll_fallback_milliseconds,
+        config.worker.lease_seconds,
+        config.worker.max_attempts,
+        config.worker.retry_backoff_seconds,
+        config.worker.query_retry_backoff_seconds
     );
     if let Some(source) = &config.model.source {
         println!("model_source={source}");
@@ -1353,4 +1529,33 @@ fn main() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_retryable_http_status, retry_delay_seconds};
+    use reqwest::StatusCode;
+
+    #[test]
+    fn retry_delay_uses_attempt_index_and_caps_at_last_value() {
+        let schedule = [1, 3, 5];
+        assert_eq!(retry_delay_seconds(&schedule, 1), 1);
+        assert_eq!(retry_delay_seconds(&schedule, 2), 3);
+        assert_eq!(retry_delay_seconds(&schedule, 3), 5);
+        assert_eq!(retry_delay_seconds(&schedule, 9), 5);
+    }
+
+    #[test]
+    fn retry_delay_defaults_when_schedule_is_empty() {
+        assert_eq!(retry_delay_seconds(&[], 1), 1);
+    }
+
+    #[test]
+    fn only_transient_http_statuses_are_retryable() {
+        assert!(is_retryable_http_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(is_retryable_http_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_http_status(StatusCode::BAD_GATEWAY));
+        assert!(!is_retryable_http_status(StatusCode::NOT_FOUND));
+        assert!(!is_retryable_http_status(StatusCode::UNAUTHORIZED));
+    }
 }
