@@ -58,7 +58,14 @@
 config/                 YAML 配置示例
 docs/                   设计说明
 scripts/                benchmark 辅助脚本
-src/main.rs             CLI、模型推理、本地队列和数据库 Worker
+src/main.rs             CLI 命令分发入口
+src/cli.rs              命令行参数解析
+src/config.rs           YAML 配置结构与加载
+src/model.rs            ONNX 模型加载、预处理与推理
+src/worker.rs           Worker 公共能力、本地 Worker 与 benchmark 编排
+src/db_worker.rs        PostgreSQL 任务领取、重试与状态更新
+src/local_queue.rs      本地 JSON 任务队列
+src/benchmark.rs        Stanford Online Products 评测逻辑
 LICENSE                 上游 MIT 许可证
 NOTICE.md               上游致谢与模型许可说明
 ```
