@@ -3,10 +3,10 @@
   &nbsp;&nbsp;&nbsp;
   <img src="./docs/images/logo-banner.png" alt="中国农业大学 禾易遗 Logo" height="88" />
   <h1>禾易遗 · SE ImageSearch</h1>
-  <p><strong>中国农业大学校园二手交易平台 Rust 本地识图搜索引擎（《软件工程》课程设计）</strong></p>
-  <p>基于 Rust + <code>tract-onnx</code> + MobileCLIP-S1 + PostgreSQL / pgvector，提供零外部 API 依赖、低内存占用的 512 维以图搜图能力</p>
+  <p><strong>中国农业大学校园二手交易平台的本地识图服务（《软件工程》课程设计）</strong></p>
+  <p>用 MobileCLIP-S1 在本地提取图片特征，通过 pgvector 查找相似商品。</p>
   <p>
-    <a href="#核心亮点">核心亮点</a> ·
+    <a href="#核心亮点">功能概览</a> ·
     <a href="#实测效果与端到端演示">实测效果</a> ·
     <a href="#架构与任务队列设计">架构设计</a> ·
     <a href="#配置与部署">配置与部署</a> ·
@@ -19,9 +19,9 @@
 
 ## 项目简介
 
-**SE ImageSearch** 是「禾易遗」校园二手交易平台的独立 **Rust 识图搜索 Worker**。它使用纯 Rust 推理引擎 `tract-onnx` 加载 **Apple MobileCLIP-S1** 图像编码器（ONNX），通过 PostgreSQL 共享任务队列与业务后端（`SE_Backend`）异步解耦，为在售商品首图及用户实时上传的搜索图片生成 **512 维 L2 归一化视觉向量**，配合 `pgvector` 余弦距离与断崖检测完成「以图搜同款」。
+**SE ImageSearch** 是「禾易遗」的 Rust 识图服务。业务后端（`SE_Backend`）把商品首图和用户上传的查询图交给 PostgreSQL 任务队列。Worker 用 `tract-onnx` 运行 Apple MobileCLIP-S1 图像编码器（ONNX），将每张图片转成经过 L2 归一化的 512 维向量。后端再用 `pgvector` 按余弦距离查找相似商品，并在相似度明显下降时截断结果。
 
-服务已部署运行于项目 2 vCPU / 2 GiB 课程服务器，采用**单 Worker、单模型实例、单推理槽**架构，实测单图推理 **~410–480 ms**，常驻内存 **~180–210 MiB**，在极低资源占用下支撑校园实拍教材与日用品的实时视觉检索。
+课程服务器有 2 vCPU 和 2 GiB 内存。服务器只运行一个 Worker，加载一份模型，每次处理一张图。实测单图推理约需 **410–480 ms**，常驻内存约为 **180–210 MiB**。
 
 ---
 
@@ -29,11 +29,11 @@
 
 | 特性 | 设计实现 |
 | --- | --- |
-| **🦀 纯 Rust 本地 ONNX 推理** | 基于 `tract-onnx`（Rust Edition 2024）直接执行 MobileCLIP-S1 图像编码器，无需安装外部 C++ ONNX Runtime，**无需调用第三方商业视觉 API、用户图片不出私域**。 |
-| **🎯 512 维归一化视觉表征** | 内置 MobileCLIP-S1 标准预处理（短边缩放至 256 + 256×256 中心裁剪 + `[0, 1]` 归一化），输出 512 维单位向量；同时保留 `MobileNetV2`（224×224）profile 供对比评测。 |
-| **⚡ 实时查询优先的 DB 任务队列** | 基于 PostgreSQL `ImageSearchTask` + `FOR UPDATE SKIP LOCKED` 实现无外部 MQ 依赖的可靠消费：**实时 `query` 任务严格优先于批量 `index_item` 任务**，防止批量建索引阻塞用户识图响应。 |
-| **🛡️ 租约容错与过期首图防护** | 通过 `leaseUntil` 任务租约与分级退避重试应对瞬时网络/数据库抖动，永久错误直接收敛 `failed`；写入商品向量前二次校验该图是否仍为商品当前首图，自动跳过过期任务避免覆盖新向量。 |
-| **📦 课程级低资源可控运行** | 单进程常驻、无公网监听端口，配合 systemd `CPUQuota=100%`、`MemoryMax=500M`、`MemorySwapMax=0`，避免与业务后端和数据库争抢资源。 |
+| **本地推理** | Worker 使用 Rust 2024 和 `tract-onnx`，无需安装 C++ ONNX Runtime，也无需将图片发送给第三方视觉 API。 |
+| **图像预处理** | MobileCLIP-S1 先将短边缩放到 256 像素，再从中心裁剪出 256×256 的图像，把像素值归一化到 `[0, 1]`。模型输出 512 维单位向量。另保留 `MobileNetV2`（224×224）配置用于对比。 |
+| **任务优先级** | Worker 通过 `FOR UPDATE SKIP LOCKED` 从 PostgreSQL 的 `ImageSearchTask` 表领取任务，优先处理用户查询（`query`），再处理批量索引（`index_item`）。无需另设消息队列。 |
+| **重试与首图检查** | `leaseUntil` 记录任务租约的到期时间。网络或数据库短暂出错时，Worker 逐步延长重试间隔。遇到永久性错误则标记为 `failed`。写入向量前会再次检查商品首图，首图已更换就跳过这次写入。 |
+| **资源限制** | Worker 以单进程常驻，不监听公网端口。为给业务后端和数据库留出资源，systemd 设置了 `CPUQuota=100%`、`MemoryMax=500M` 和 `MemorySwapMax=0`。 |
 
 ---
 
@@ -41,13 +41,13 @@
 
 ### 1. MobileCLIP-S1 512 维实拍相似度矩阵
 
-以下两组评测均使用真实校园二手商品实拍照片，**查询图与结果图并非同一张照片**，每张候选左下角标注余弦相似度：
+两组测试都使用校园二手商品实拍图。查询图和候选图是分别拍摄的，候选图左下角标出了余弦相似度。
 
 <div align="center">
   <img src="./docs/demo/similarity-books.jpg" alt="教材类识图相似度矩阵" width="94%" />
   <br />
   <strong>教材类实测（MobileCLIP-S1 · 512 维）</strong><br />
-  <sub>同一教材的另一张不同角度实拍稳居首位：《数据结构教程》约 0.92–0.95+，《计算机网络（第 8 版）》约 0.91–0.93；同时可见封面视觉版式相近的其他教材也会作为次近邻被自然拉开分数差距。</sub>
+  <sub>两组教材查询中，排在第一位的都是同一本书从其他角度拍摄的照片。《数据结构教程》的相似度约为 0.92–0.95，部分超过 0.95，《计算机网络（第 8 版）》约为 0.91–0.93。封面相似的其他教材得分较低。</sub>
 </div>
 
 <br />
@@ -56,7 +56,7 @@
   <img src="./docs/demo/similarity-goods.jpg" alt="日用与运动类识图相似度矩阵" width="94%" />
   <br />
   <strong>日用与运动类实测（MobileCLIP-S1 · 512 维）</strong><br />
-  <sub>自行车/三轮车与餐椅能稳定召回同类物品；水壶与台灯在更低分数区间会混入外形相近的咖啡机或灯具，因此在后端配合<strong>断崖检测（Cliff Detection）</strong>动态截断尾部弱相关结果。</sub>
+  <sub>搜自行车、三轮车和餐椅时，排在前面的多是同类物品。搜水壶和台灯时，靠后的结果里也有外形相似的咖啡机或其他灯具。后端用断崖检测（Cliff Detection）在得分明显下降处截断结果。</sub>
 </div>
 
 ### 2. Stanford Online Products 基准与服务器实测对比
@@ -65,10 +65,10 @@
   <img src="./docs/demo/benchmark-summary.png" alt="MobileCLIP-S1 与 MobileNetV2 基准评测对比" width="90%" />
   <br />
   <strong>Ubuntu 课程服务器实测（Stanford Online Products 1000 类子集）</strong><br />
-  <sub>MobileCLIP-S1 达到 <strong>Recall@5 77.7% / Recall@1 64.1%</strong>（p50 415.26 ms、p95 452.28 ms、峰值内存 210 MiB），较 MobileNetV2（Recall@5 67.5% / Recall@1 55.0%，p50 52.64 ms、峰值 66 MiB）召回率显著提升，同时依然稳控在 500 MiB systemd 限额以内。</sub>
+  <sub>MobileCLIP-S1 的 Recall@5 为 77.7%，Recall@1 为 64.1%，高于 MobileNetV2 的 67.5% 和 55.0%。代价是推理更慢，内存用量也更高。两者的 p50 分别为 415.26 ms 和 52.64 ms，峰值内存分别为 210 MiB 和 66 MiB，均低于 systemd 的 500 MiB 限额。MobileCLIP-S1 的 p95 为 452.28 ms。</sub>
 </div>
 
-### 3. 学生端实机「以图搜图」端到端联动
+### 3. 学生端以图搜图演示
 
 <table>
   <tr>
@@ -76,13 +76,13 @@
       <img src="./docs/demo/image-search-book.gif" alt="学生端教材以图搜图实机演示" width="250" />
       <br />
       <strong>教材拍照找同款</strong><br />
-      <sub>前端直传 COS + ALTCHA 防刷 → Rust Worker 实时推理 → 命中在售《计算机操作系统》</sub>
+      <sub>通过 ALTCHA 验证后，学生端把照片直传到 COS。Rust Worker 处理图片后，搜索结果中出现了在售的《计算机操作系统》。</sub>
     </td>
     <td align="center" width="50%">
       <img src="./docs/demo/image-search-kettle.gif" alt="学生端水壶以图搜图实机演示" width="250" />
       <br />
       <strong>宿舍水壶找相似电器</strong><br />
-      <sub>上传水壶实拍后首位返回同款电热水壶及相关电热器具</sub>
+      <sub>同款电热水壶排在第一，后面还列出了其他相似电器。</sub>
     </td>
   </tr>
 </table>
@@ -91,7 +91,7 @@
 
 ## 架构与任务队列设计
 
-### 1. 端到端数据流（建索引 & 实时识图）
+### 1. 商品索引和图片查询流程
 
 ```mermaid
 sequenceDiagram
@@ -139,10 +139,10 @@ stateDiagram-v2
     failed --> [*]
 ```
 
-核心工程约束：
-- 只为商品首图建立索引，配合 `pgvector` 精确检索（当前校园数据规模下无需 HNSW 近似误差）。
+Worker 处理任务时遵循以下规则。
+- 只为商品首图建立索引。按目前的商品数量，`pgvector` 精确检索已够用，无需采用 HNSW 近似检索。
 - 查询任务（`query`）与建索引任务（`index_item`）配置独立的退避时间序列（`queryRetryBackoffSeconds` / `retryBackoffSeconds`）。
-- 单个任务失败仅记录错误并继续轮询，常驻 Worker 进程永不因脏数据崩溃退出。
+- 如果某个任务失败，Worker 会记录错误，继续轮询其他任务。
 - 模型权重、数据集、图片、生产配置和数据库凭据均不提交到 Git。
 
 ### 3. 代码模块结构
@@ -236,7 +236,7 @@ scripts/run-benchmark.sh
 - 上游仓库：https://github.com/pjankiewicz/visual-search
 - 上游许可证：MIT（详见 [`LICENSE`](./LICENSE) 与衍生项目说明 [`NOTICE.md`](./NOTICE.md)）
 
-感谢原作者开源 Rust 视觉搜索实现；本项目遵循 MIT 许可证并保留完整版权声明。
+感谢 Paweł Jankiewicz 开源 Rust 视觉搜索代码。本项目按 MIT 许可证保留了原有版权声明。
 
 ### 模型与数据说明
 
